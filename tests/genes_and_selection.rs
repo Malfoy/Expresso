@@ -49,6 +49,121 @@ fn counts(path: &Path) -> BTreeMap<String, u64> {
 }
 
 #[test]
+fn strand_specific_index_separates_antisense_targets_and_keeps_shared_filters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("genome.fa"),
+        ">chr1\nAAACCGTNNNACCACTGNNNACTACGA\n",
+    )
+    .unwrap();
+    let rows = [
+        ("A", 1, 7, '+'),
+        ("B", 1, 7, '-'),
+        ("C", 11, 17, '+'),
+        ("D", 21, 27, '+'),
+        ("E", 21, 27, '+'),
+        ("F", 21, 27, '-'),
+    ];
+    let annotation: String = rows
+        .iter()
+        .map(|(gene, start, end, strand)| {
+            format!("chr1\ttest\texon\t{start}\t{end}\t.\t{strand}\t.\tgene_id \"{gene}\";\n")
+        })
+        .collect();
+    fs::write(dir.join("annotation.gtf"), annotation).unwrap();
+    fs::write(
+        dir.join("reads.fa"),
+        concat!(
+            ">a\nAAACCGT\n",
+            ">b1\nACGGTTT\n",
+            ">b2\nACGGTTT\n",
+            ">c\nACCACTG\n",
+            ">unannotated_reverse\nCAGTGGT\n",
+            ">shared\nACTACGA\n",
+            ">f\nTCGTAGT\n",
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("samples.tsv"), "sample\treads.fa\treads\n").unwrap();
+
+    success(
+        dir,
+        &[
+            "run",
+            "--gtf",
+            "annotation.gtf",
+            "--genome",
+            "genome.fa",
+            "--level",
+            "gene",
+            "--strand-specific",
+            "--index",
+            "idx",
+            "--k",
+            "7",
+            "--fof",
+            "samples.tsv",
+            "--output",
+            "results",
+            "--threads",
+            "2",
+            "--batch-bases",
+            "3",
+            "--viewer-index",
+        ],
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("idx/metadata.json")).unwrap()).unwrap();
+    assert_eq!(metadata["strand_specific"], true);
+    assert_eq!(metadata["indexed_kmers"], 3);
+    assert_eq!(metadata["oriented_kmers"], 5);
+    assert_eq!(metadata["duplicate_kmers"], 1);
+
+    success(
+        dir,
+        &[
+            "export",
+            "--input",
+            "results/abundance.eai",
+            "--output",
+            "csv",
+            "--with-names",
+            "--compression",
+            "none",
+        ],
+    );
+    let expected = [("A", 1), ("B", 2), ("C", 1), ("D", 0), ("E", 0), ("F", 1)]
+        .into_iter()
+        .map(|(gene, count)| (gene.to_owned(), count))
+        .collect();
+    assert_eq!(counts(&dir.join("csv/datasets/sample.csv")), expected);
+    let export: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("csv/manifest.json")).unwrap()).unwrap();
+    assert_eq!(export["strand_specific"], true);
+
+    success(
+        dir,
+        &[
+            "quantify",
+            "--index",
+            "idx",
+            "--fof",
+            "samples.tsv",
+            "--output",
+            "serial",
+            "--threads",
+            "1",
+            "--format",
+            "csv",
+            "--compression",
+            "none",
+        ],
+    );
+    assert_eq!(counts(&dir.join("serial/datasets/sample.csv")), expected);
+}
+
+#[test]
 fn genes_use_union_ownership_and_never_bridge_separated_exons() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

@@ -68,6 +68,71 @@ impl Drop for Browser {
     }
 }
 
+fn check_viewer_numeric_edges(browser: &Browser) {
+    assert_eq!(
+        browser.js(r#"
+            return import('./statistics.js').then(({Distribution,compareStatistics,parsePercentiles})=>{
+                const max=(1n<<64n)-1n;
+                const exact=new Distribution({threshold:max-2n,excludeZeros:true});
+                for (const value of [null,0n,max-2n,max]) exact.add(value);
+                const quantiles=exact.result([0,25,100]);
+                const ranks=exact.result([25],'nearest-rank');
+                return [
+                    quantiles.known,quantiles.missing,quantiles.nonzero,quantiles.above,
+                    quantiles.distribution_n,quantiles.total.toString(),quantiles.mean,quantiles.median,
+                    quantiles.stddev,quantiles.percentiles[0].toString(),quantiles.percentiles[25],
+                    quantiles.percentiles[100].toString(),ranks.percentiles[25].toString(),
+                    compareStatistics(max,'18446744073709551614.99'),
+                    compareStatistics(null,max),parsePercentiles('100; 25.5, 0 25.500000')
+                ];
+            });
+        "#),
+        json!([
+            3, 1, 2, 1, 2, "36893488147419103228", "18446744073709551614",
+            "18446744073709551614", 1, "18446744073709551613", "18446744073709551613.5",
+            "18446744073709551615", "18446744073709551613", 1, 1, [0, 25.5, 100]
+        ])
+    );
+    assert_eq!(
+        browser.js(r#"
+            return import('./statistics.js').then(({Distribution,summaryChunkSize})=>{
+                const sample=()=>{
+                    const d=new Distribution({sampleSize:8,seed:42,method:'sample',integer:false});
+                    for(let i=0;i<1000;i++) d.add(i);
+                    return d.result([0,25,50,100]);
+                };
+                const result=sample();
+                return [
+                    result.sample_n,result.quantiles_approximate,result.mean,
+                    result.percentiles[0],result.percentiles[100],
+                    JSON.stringify(result)===JSON.stringify(sample()),
+                    summaryChunkSize(10000000),summaryChunkSize(10000000,{method:'sample',sampleSize:8000})
+                ];
+            });
+        "#),
+        json!([8, true, 499.5, 0, 999, true, 1, 125])
+    );
+    assert_eq!(
+        browser.js(r#"
+            return import('./display.js').then(({formatAbundance,foldChange,normalize,makeSummary,sortIds})=>{
+                const max=(1n<<64n)-1n, ids=[2,1,0];
+                const summary=makeSummary(ids);
+                summary.total=[max-1n,max,max-1n];
+                const dataset={kind:'dataset',total_kmers:{numerator:'4000000',scale:1000000}};
+                return [
+                    formatAbundance(max,'raw','scientific'),formatAbundance(999500n,'raw','human'),
+                    foldChange(0n,0n,5,'log-fold'),foldChange(null,max,5),
+                    foldChange(1n,2n,4,'log-fold'),
+                    Number.isFinite(foldChange(Number.MIN_VALUE,Number.MAX_VALUE,2,'log-fold')),
+                    normalize(2n,{kmer_length:10},dataset,'length-cpm'),
+                    sortIds(ids,[{},{},{}],'total-desc',summary),ids
+                ];
+            });
+        "#),
+        json!(["1.84e+19", "1.00M", null, null, 1, true, 50000, [1, 0, 2], [2, 1, 0]])
+    );
+}
+
 #[test]
 #[ignore = "requires Firefox and geckodriver listening on localhost:4444"]
 fn large_selection_reads_only_visible_counts_and_streams_full_csv() {
@@ -543,6 +608,7 @@ fn large_selection_reads_only_visible_counts_and_streams_full_csv() {
         json!({"text":toy.to_str().unwrap()}),
     );
     browser.wait("return document.getElementById('target-count').textContent==='6' && document.getElementById('controls').dataset.ready==='true'");
+    check_viewer_numeric_edges(&browser);
     assert_eq!(
         browser.js("return document.getElementById('overview-tab').getAttribute('aria-selected')"),
         "true"

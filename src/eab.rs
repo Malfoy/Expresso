@@ -109,3 +109,96 @@ pub fn decode(input: impl Read, targets: usize, reference: &[u8; 32]) -> Result<
     let vector = PackedVector::read(input, targets, reference)?;
     (0..targets).map(|i| vector.get(i)).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REFERENCE: [u8; 32] = [42; 32];
+
+    fn fixture() -> Vec<u8> {
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend([2, 0, 0, 0]);
+        bytes.extend(3u64.to_le_bytes());
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(u64::MAX.to_le_bytes());
+        bytes.extend(REFERENCE);
+        for value in [0u64, 42, u64::MAX] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.push(0b00_10_01_00);
+        bytes.extend(crc32fast::hash(&bytes).to_le_bytes());
+        bytes
+    }
+
+    fn reject(bytes: &[u8], message: &str) {
+        match PackedVector::read(bytes, 3, &REFERENCE) {
+            Ok(_) => panic!("accepted malformed EAB, expected {message}"),
+            Err(error) => assert!(error.to_string().contains(message), "{error}"),
+        }
+    }
+
+    #[test]
+    fn eab_decodes_all_codes_and_rejects_out_of_range_queries() {
+        let input = fixture();
+        let vector = PackedVector::read(input.as_slice(), 3, &REFERENCE).unwrap();
+        assert_eq!(vector.get(0).unwrap(), 0);
+        assert_eq!(vector.get(1).unwrap(), 42);
+        assert_eq!(vector.get(2).unwrap(), u64::MAX);
+        assert!(vector.get(3).is_err());
+        assert!(vector.get(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn eab_checks_header_and_codebook_even_with_valid_crc() {
+        for (offset, value, message) in [
+            (0, 0, "Invalid EAB magic"),
+            (8, 1, "Unsupported EAB encoding"),
+            (8, 17, "Unsupported EAB encoding"),
+            (9, 1, "Unsupported EAB encoding"),
+            (12, 4, "EAB reference mismatch"),
+            (20, 0, "Invalid EAB codebook size"),
+            (20, 5, "Invalid EAB codebook size"),
+            (24, 2, "Invalid EAB payload length"),
+            (32, 0, "Invalid EAB codebook"),
+            (40, 0, "EAB reference mismatch"),
+            (72, 1, "Invalid EAB codebook"),
+            (80, 0, "Invalid EAB codebook"),
+        ] {
+            let mut input = fixture();
+            input[offset] = value;
+            let end = input.len() - 4;
+            let crc = crc32fast::hash(&input[..end]);
+            input[end..].copy_from_slice(&crc.to_le_bytes());
+            reject(&input, message);
+        }
+    }
+
+    #[test]
+    fn eab_rejects_unselected_invalid_codes_and_nonzero_padding() {
+        let mut input = fixture();
+        let packed = input.len() - 5;
+        let end = input.len() - 4;
+        for (byte, message) in [
+            (0b00_11_01_00, "EAB code outside codebook"),
+            (0b10_10_01_00, "Nonzero EAB padding"),
+        ] {
+            input[packed] = byte;
+            let crc = crc32fast::hash(&input[..end]);
+            input[end..].copy_from_slice(&crc.to_le_bytes());
+            reject(&input, message);
+        }
+    }
+
+    #[test]
+    fn eab_rejects_every_truncation_and_trailing_bytes() {
+        let input = fixture();
+        for end in 0..input.len() {
+            reject(&input[..end], "failed to fill whole buffer");
+        }
+        let mut input = input;
+        input.push(0);
+        reject(&input, "Trailing data");
+    }
+}

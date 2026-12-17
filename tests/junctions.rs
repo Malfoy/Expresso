@@ -157,6 +157,8 @@ fn gene_junction_indexes_match_independent_transcript_and_pair_oracles() {
                 "gene",
                 "--junctions",
                 mode,
+                "--junction-min-anchor",
+                "1",
                 "--junction-max-exons",
                 limit,
                 "-i",

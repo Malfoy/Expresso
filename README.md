@@ -250,6 +250,23 @@ expresso export --input viewer-demo-results --output filtered-counts \
 
 ## Advanced analyses
 
+### Count genes, exons, and genomic regions together
+
+```bash
+expresso run --genomic-features \
+  --gtf annotation.gtf.gz --genome genome.fa.gz \
+  --junctions annotated --index feature-index --output feature-results \
+  --fof datasets.tsv --matrix-normalization fraction --threads 16 --jobs 4
+
+expresso stat --index feature-index --output exon-coverage.csv
+```
+
+Find the gene, exon, intron, intergenic, and junction matrices in
+`feature-results/matrices/`. Add `--reference-pair other.gtf.gz other.fa.gz`
+to enrich the index or `--by-gene-type` to split the gene matrix by biotype.
+
+[Genomic feature options and matrix definitions](docs/CLI.md#count-genes-exons-and-genomic-regions-together)
+
 ### Include exon junctions in gene quantification
 
 Add junctions documented by the annotation:

@@ -309,6 +309,7 @@ pub fn run(args: &ExportArgs) -> Result<()> {
     let report = serde_json::json!({
         "source":input, "source_format":"EAB v1", "format":"csv", "approximate":true,
         "level":level, "with_names":with_names,
+        "strand_specific":manifest["strand_specific"].as_bool().unwrap_or(false),
         "normalization":args.normalization,
         "normalization_semantics":"cpm = count * 1e6 / full weighted valid dataset k-mers; coverage = count / valid exonic reference k-mer positions; length-cpm = cpm / k-mer length. Global uses the pooled dataset total. Normalized export omits raw summary statistics. Value bounds apply to decoded raw counts.",
         "filters":{"targets_selected":selected.len(), "min_value":args.min_value,"max_value":args.max_value},

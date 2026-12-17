@@ -1,10 +1,12 @@
-use crate::{BuildArgs, input};
+use crate::{BuildArgs, features, input};
 use anyhow::{Context, Result, ensure};
 use ggcat_api::{ExtraElaboration, GGCATConfig, GGCATInstance, GeneralSequenceBlockData};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use sshash_lib::streaming_query::LookupResult;
 use sshash_lib::{BuildConfiguration, Dictionary, DictionaryBuilder, Kmer, KmerBits};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Write},
     path::Path,
@@ -12,7 +14,9 @@ use std::{
 };
 
 const FORMAT_VERSION: u32 = 1;
+const FEATURE_FORMAT_VERSION: u32 = 2;
 pub(crate) const OWNER_MAGIC: &[u8; 8] = b"EXPRown1";
+const STRANDED_OWNER_MAGIC: &[u8; 8] = b"EXPRstr1";
 
 #[derive(Serialize, Deserialize)]
 pub struct Exon {
@@ -35,12 +39,19 @@ pub struct Metadata {
     pub owner_bits: u8,
     pub indexed_kmers: usize,
     pub duplicate_kmers: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strand_specific: bool,
+    /// Number of observed orientations across the canonical SSHash keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oriented_kmers: Option<usize>,
     #[serde(default)]
     pub level: crate::Level,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub junctions: Option<crate::junctions::Metadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isoforms: Option<crate::isoforms::ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<features::Catalog>,
     pub exons: Vec<Exon>,
 }
 
@@ -48,8 +59,13 @@ impl Metadata {
     pub fn load(dir: &Path) -> Result<Self> {
         let meta: Self =
             serde_json::from_reader(BufReader::new(File::open(dir.join("metadata.json"))?))?;
+        let version = if meta.features.is_some() {
+            FEATURE_FORMAT_VERSION
+        } else {
+            FORMAT_VERSION
+        };
         ensure!(
-            meta.format_version == FORMAT_VERSION && meta.sshash_version == "0.7.1",
+            meta.format_version == version && meta.sshash_version == "0.7.1",
             "unsupported index version; rebuild the index"
         );
         ensure!(
@@ -57,41 +73,74 @@ impl Metadata {
             "invalid index k"
         );
         ensure!(!meta.exons.is_empty(), "index contains no targets");
+        if let Some(catalog) = &meta.features {
+            catalog.validate(meta.exons.len())?;
+        }
         Ok(meta)
     }
 }
 
 // One reserved value for unassigned, one for shared. No auxiliary hash map.
-pub enum Owners {
+enum OwnerTable {
     U16(Vec<u16>),
     U32(Vec<u32>),
 }
 
+pub struct Owners {
+    table: OwnerTable,
+    strand_specific: bool,
+}
+
+#[inline]
+fn owner_slot(hit: LookupResult, strand_specific: bool) -> usize {
+    let id = hit.kmer_id as usize;
+    if strand_specific {
+        // SSHash reports orientation relative to the stored simplitig, which
+        // is consistent between index construction and subsequent queries.
+        2 * id + usize::from(hit.kmer_orientation < 0)
+    } else {
+        id
+    }
+}
+
 impl Owners {
     #[inline]
-    pub fn exon(&self, kmer: usize) -> Option<usize> {
-        match self {
-            Self::U16(v) => {
-                let x = v[kmer];
-                (x != 0 && x != u16::MAX).then(|| x as usize - 1)
-            }
-            Self::U32(v) => {
-                let x = v[kmer];
-                (x != 0 && x != u32::MAX).then(|| x as usize - 1)
-            }
+    fn id(&self, slot: usize) -> u32 {
+        match &self.table {
+            OwnerTable::U16(v) => match v[slot] {
+                u16::MAX => u32::MAX,
+                id => u32::from(id),
+            },
+            OwnerTable::U32(v) => v[slot],
         }
     }
+
+    #[inline]
+    pub fn slot(&self, hit: LookupResult) -> usize {
+        owner_slot(hit, self.strand_specific)
+    }
+
+    #[inline]
+    pub fn target(&self, hit: LookupResult) -> Option<usize> {
+        let id = self.id(self.slot(hit));
+        (id != 0 && id != u32::MAX).then(|| id as usize - 1)
+    }
+
     fn write(&self, path: &Path) -> Result<()> {
         let mut out = BufWriter::new(File::create(path)?);
-        out.write_all(OWNER_MAGIC)?;
-        match self {
-            Self::U16(v) => {
+        out.write_all(if self.strand_specific {
+            STRANDED_OWNER_MAGIC
+        } else {
+            OWNER_MAGIC
+        })?;
+        match &self.table {
+            OwnerTable::U16(v) => {
                 out.write_all(&[16])?;
                 for x in v {
                     out.write_all(&x.to_le_bytes())?;
                 }
             }
-            Self::U32(v) => {
+            OwnerTable::U32(v) => {
                 out.write_all(&[32])?;
                 for x in v {
                     out.write_all(&x.to_le_bytes())?;
@@ -104,7 +153,11 @@ impl Owners {
     pub fn load(dir: &Path, meta: &Metadata) -> Result<Self> {
         let file = File::open(dir.join("owners.bin"))?;
         ensure!(matches!(meta.owner_bits, 16 | 32), "invalid owner width");
-        let expected = (meta.indexed_kmers as u64)
+        let slots = meta
+            .indexed_kmers
+            .checked_mul(if meta.strand_specific { 2 } else { 1 })
+            .context("invalid owner table size")?;
+        let expected = (slots as u64)
             .checked_mul(meta.owner_bits as u64 / 8)
             .and_then(|n| n.checked_add(9))
             .context("invalid owner table size")?;
@@ -115,30 +168,40 @@ impl Owners {
         let mut reader = BufReader::new(file);
         let mut header = [0; 9];
         reader.read_exact(&mut header)?;
+        let magic = if meta.strand_specific {
+            STRANDED_OWNER_MAGIC
+        } else {
+            OWNER_MAGIC
+        };
         ensure!(
-            &header[..8] == OWNER_MAGIC && header[8] == meta.owner_bits,
+            &header[..8] == magic && header[8] == meta.owner_bits,
             "invalid owner table header"
         );
-        let owners = if meta.owner_bits == 16 {
-            let mut v = Vec::with_capacity(meta.indexed_kmers);
-            for _ in 0..meta.indexed_kmers {
+        let table = if meta.owner_bits == 16 {
+            let mut v = Vec::with_capacity(slots);
+            for _ in 0..slots {
                 let mut b = [0; 2];
                 reader.read_exact(&mut b)?;
                 v.push(u16::from_le_bytes(b));
             }
-            Self::U16(v)
+            OwnerTable::U16(v)
         } else {
-            let mut v = Vec::with_capacity(meta.indexed_kmers);
-            for _ in 0..meta.indexed_kmers {
+            let mut v = Vec::with_capacity(slots);
+            for _ in 0..slots {
                 let mut b = [0; 4];
                 reader.read_exact(&mut b)?;
                 v.push(u32::from_le_bytes(b));
             }
-            Self::U32(v)
+            OwnerTable::U32(v)
         };
-        for i in 0..meta.indexed_kmers {
+        let owners = Self {
+            table,
+            strand_specific: meta.strand_specific,
+        };
+        for i in 0..slots {
+            let id = owners.id(i);
             ensure!(
-                owners.exon(i).is_none_or(|e| e < meta.exons.len()),
+                id == u32::MAX || id as usize <= meta.exons.len(),
                 "invalid target ID in owner table"
             );
         }
@@ -159,7 +222,7 @@ impl AtomicOwners {
             Self::U32((0..kmers).map(|_| AtomicU32::new(0)).collect())
         })
     }
-    fn assign(&self, kmer: usize, exon: u64) {
+    fn assign(&self, kmer: usize, exon: u64, parents: Option<&[(u32, u32)]>) {
         macro_rules! assign {
             ($v:expr, $ty:ty) => {{
                 let slot = &$v[kmer];
@@ -169,7 +232,21 @@ impl AtomicOwners {
                     if old == id || old == <$ty>::MAX {
                         break;
                     }
-                    let new = if old == 0 { id } else { <$ty>::MAX };
+                    let new = if old == 0 {
+                        id
+                    } else if let Some(parents) = parents {
+                        let (old_root, old_exonic) = parents[old as usize - 1];
+                        let (root, exonic) = parents[id as usize - 1];
+                        if old_exonic != 0 && old_exonic == exonic {
+                            exonic as $ty
+                        } else if old_root == root {
+                            root as $ty
+                        } else {
+                            <$ty>::MAX
+                        }
+                    } else {
+                        <$ty>::MAX
+                    };
                     match slot.compare_exchange_weak(old, new, Ordering::Relaxed, Ordering::Relaxed)
                     {
                         Ok(_) => break,
@@ -183,10 +260,10 @@ impl AtomicOwners {
             Self::U32(v) => assign!(v, u32),
         }
     }
-    fn finish(self) -> Owners {
+    fn finish(self) -> OwnerTable {
         match self {
-            Self::U16(v) => Owners::U16(v.into_iter().map(AtomicU16::into_inner).collect()),
-            Self::U32(v) => Owners::U32(v.into_iter().map(AtomicU32::into_inner).collect()),
+            Self::U16(v) => OwnerTable::U16(v.into_iter().map(AtomicU16::into_inner).collect()),
+            Self::U32(v) => OwnerTable::U32(v.into_iter().map(AtomicU32::into_inner).collect()),
         }
     }
 }
@@ -223,6 +300,35 @@ pub fn publish(stage: tempfile::TempDir, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+// GGCAT's minimizer calculation underflows at k=3. There are at most
+// 32 canonical 3-mers, so use one single-k-mer simplitig per key.
+fn write_single_kmer_simplitigs(reference: &Path, path: &Path) -> Result<()> {
+    let mut keys = BTreeSet::new();
+    input::records(reference, |_, sequence| {
+        for window in sequence
+            .windows(3)
+            .filter(|w| w.iter().all(|&b| input::is_dna(b)))
+        {
+            let forward = [window[0], window[1], window[2]].map(|b| b.to_ascii_uppercase());
+            let reverse = [
+                crate::exons::complement(forward[2])?,
+                crate::exons::complement(forward[1])?,
+                crate::exons::complement(forward[0])?,
+            ];
+            keys.insert(forward.min(reverse));
+        }
+        Ok(())
+    })?;
+    let mut output = BufWriter::new(File::create(path)?);
+    for (i, key) in keys.into_iter().enumerate() {
+        writeln!(output, ">{}", i + 1)?;
+        output.write_all(&key)?;
+        output.write_all(b"\n")?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
 pub fn build(args: &BuildArgs) -> Result<()> {
     if args.isoforms {
         return crate::isoforms::build(args);
@@ -232,7 +338,12 @@ pub fn build(args: &BuildArgs) -> Result<()> {
         "threads and memory-gb must be positive"
     );
     let m = args.minimizer.unwrap_or(19.min(args.k.saturating_sub(2)));
-    args.junctions.validate(args.level, args.gtf.is_some())?;
+    let level = if args.genomic_features {
+        crate::Level::Gene
+    } else {
+        args.level
+    };
+    args.junctions.validate(level, args.gtf.is_some())?;
     let mut config = BuildConfiguration::new(args.k, m).map_err(anyhow::Error::msg)?;
     let stage = staging(&args.index)?;
     let scratch = if let Some(dir) = &args.temp_dir {
@@ -245,26 +356,36 @@ pub fn build(args: &BuildArgs) -> Result<()> {
             .prefix("scratch-")
             .tempdir_in(stage.path())?
     };
-    let generated = stage.path().join(if args.level == crate::Level::Gene {
+    let generated = stage.path().join(if args.genomic_features {
+        "reference-features.fa"
+    } else if level == crate::Level::Gene {
         "reference-genes.fa"
     } else {
         "reference-exons.fa"
     });
     let mut junction_metadata = None;
+    let mut feature_catalog = None;
     let reference = if let Some(gtf) = &args.gtf {
-        let stats = crate::exons::extract_reference(
-            gtf,
-            &args.genome,
-            &generated,
-            crate::output::Compression::None,
-            args.level,
-            args.k,
-            &args.junctions,
-        )?;
+        let stats = if args.genomic_features {
+            let (catalog, stats) = features::prepare(args, &generated)?;
+            feature_catalog = Some(catalog);
+            stats
+        } else {
+            crate::exons::extract_reference(
+                gtf,
+                &args.genome,
+                &generated,
+                crate::output::Compression::None,
+                level,
+                args.k,
+                &args.junctions,
+            )?
+        };
         if args.junctions.junctions != crate::junctions::Mode::None {
             junction_metadata = Some(crate::junctions::Metadata {
                 mode: args.junctions.junctions,
                 max_exons: args.junctions.junction_max_exons,
+                min_anchor: args.junctions.junction_min_anchor,
                 exon_counting: crate::junctions::ExonCounting::MergedOverlaps,
                 stats,
             });
@@ -277,7 +398,18 @@ pub fn build(args: &BuildArgs) -> Result<()> {
     };
     let normalized = scratch.path().join("exons.fa");
     let mut out = BufWriter::new(File::create(&normalized)?);
-    let mut exons: Vec<Exon> = Vec::new();
+    let mut exons: Vec<Exon> = feature_catalog.as_ref().map_or_else(Vec::new, |catalog| {
+        catalog
+            .items
+            .iter()
+            .map(|item| Exon {
+                name: item.name.clone(),
+                length: 0,
+                unique_kmers: 0,
+                kmer_length: Some(0),
+            })
+            .collect()
+    });
     let mut gene_ids = std::collections::HashMap::new();
     let mut runs = 0usize;
     input::records(reference, |header, seq| {
@@ -286,7 +418,9 @@ pub fn build(args: &BuildArgs) -> Result<()> {
             .next()
             .context("empty reference header")?
             .to_string();
-        let id = if args.level == crate::Level::Gene {
+        let id = if feature_catalog.is_some() {
+            name.parse().context("invalid genomic feature ID")?
+        } else if level == crate::Level::Gene {
             *gene_ids.entry(name.clone()).or_insert(exons.len() + 1)
         } else {
             exons.len() + 1
@@ -300,10 +434,13 @@ pub fn build(args: &BuildArgs) -> Result<()> {
             });
         }
         // Junction contexts are additional evidence, not extra exonic reference length.
-        let is_junction = args.gtf.is_some()
-            && header
-                .split(|b| b.is_ascii_whitespace())
-                .any(|field| field == b"kind=junction");
+        let is_junction = feature_catalog
+            .as_ref()
+            .is_some_and(|c| c.items[id - 1].kind == features::Kind::Junction)
+            || args.gtf.is_some()
+                && header
+                    .split(|b| b.is_ascii_whitespace())
+                    .any(|field| field == b"kind=junction");
         if !is_junction {
             exons[id - 1].length = exons[id - 1]
                 .length
@@ -342,43 +479,47 @@ pub fn build(args: &BuildArgs) -> Result<()> {
         args.k
     );
     let simplitigs = stage.path().join("simplitigs.fa");
-    // Link GGCAT into EXPRESSO so building an index needs no external executable.
-    // Input has already been decompressed, parsed, and normalized by Helicase.
-    let ggcat = GGCATInstance::create(GGCATConfig {
-        temp_dir: Some(scratch.path().join("ggcat")),
-        memory: args.memory_gb as f64,
-        prefer_memory: false,
-        total_threads_count: args.threads,
-        intermediate_compression_level: None,
-        stats_file: None,
-        messages_callback: Some(|_, message| eprintln!("GGCAT: {message}")),
-    })
-    .context("initializing bundled GGCAT")?;
-    ggcat
-        .build_graph(
-            vec![GeneralSequenceBlockData::FASTA((normalized.clone(), None))],
-            simplitigs.clone(),
-            None,
-            args.k,
-            args.threads,
-            false,
-            None,
-            false,
-            1,
-            ExtraElaboration::FastSimplitigs,
-            None,
-        )
-        .context("building GGCAT simplitigs")?;
+    if args.k == 3 {
+        write_single_kmer_simplitigs(&normalized, &simplitigs)?;
+    } else {
+        // Link GGCAT into EXPRESSO so building an index needs no external executable.
+        // Input has already been decompressed, parsed, and normalized by Helicase.
+        let ggcat = GGCATInstance::create(GGCATConfig {
+            temp_dir: Some(scratch.path().join("ggcat")),
+            memory: args.memory_gb as f64,
+            prefer_memory: false,
+            total_threads_count: args.threads,
+            intermediate_compression_level: None,
+            stats_file: None,
+            messages_callback: Some(|_, message| eprintln!("GGCAT: {message}")),
+        })
+        .context("initializing bundled GGCAT")?;
+        ggcat
+            .build_graph(
+                vec![GeneralSequenceBlockData::FASTA((normalized.clone(), None))],
+                simplitigs.clone(),
+                None,
+                args.k,
+                args.threads,
+                false,
+                None,
+                false,
+                1,
+                ExtraElaboration::FastSimplitigs,
+                None,
+            )
+            .context("building GGCAT simplitigs")?;
+    }
     let mut sequences = Vec::new();
     input::records(&simplitigs, |_, seq| {
         ensure!(
             seq.len() >= args.k && seq.iter().all(|b| input::is_dna(*b)),
-            "invalid GGCAT simplitig"
+            "invalid simplitig"
         );
         sequences.push(String::from_utf8(seq.to_ascii_uppercase())?);
         Ok(())
     })?;
-    ensure!(!sequences.is_empty(), "GGCAT produced no simplitigs");
+    ensure!(!sequences.is_empty(), "no simplitigs were produced");
     config.num_threads = args.threads;
     config.ram_limit_gib = args.memory_gb;
     config.tmp_dirname = scratch.path().join("sshash");
@@ -392,42 +533,65 @@ pub fn build(args: &BuildArgs) -> Result<()> {
         .build_from_sequences(sequences)
         .map_err(anyhow::Error::msg)?;
     let count = num_kmers(&dict)?;
-    let owners = AtomicOwners::new(count, exons.len())?;
+    let slots_per_key = if args.strand_specific { 2 } else { 1 };
+    let slots = count
+        .checked_mul(slots_per_key)
+        .context("owner table too large")?;
+    let owners = AtomicOwners::new(slots, exons.len())?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
         .build()?;
-    eprintln!("Assigning {count} k-mers to exons");
-    sshash_lib::dispatch_on_k!(args.k, K => assign::<K>(&normalized, &dict, &owners, &pool))?;
-    let owners = owners.finish();
-    let (bits, unassigned, duplicate) = match &owners {
-        Owners::U16(v) => (
-            16,
-            v.iter().filter(|x| **x == 0).count(),
-            v.iter().filter(|x| **x == u16::MAX).count(),
-        ),
-        Owners::U32(v) => (
-            32,
-            v.iter().filter(|x| **x == 0).count(),
-            v.iter().filter(|x| **x == u32::MAX).count(),
-        ),
+    eprintln!("Assigning {count} dictionary keys to targets");
+    let parents = feature_catalog.as_ref().map(features::Catalog::parents);
+    sshash_lib::dispatch_on_k!(args.k, K => assign::<K>(&normalized, &dict, &owners, &pool, args.strand_specific, parents.as_deref()))?;
+    let owners = Owners {
+        table: owners.finish(),
+        strand_specific: args.strand_specific,
     };
-    ensure!(
-        unassigned == 0,
-        "{unassigned} simplitig k-mers have no exon; inconsistent GGCAT/SSHash index"
-    );
-    for i in 0..count {
-        if let Some(e) = owners.exon(i) {
-            exons[e].unique_kmers += 1;
+    let bits = match &owners.table {
+        OwnerTable::U16(_) => 16,
+        OwnerTable::U32(_) => 32,
+    };
+    let mut observed = 0;
+    let mut duplicate = 0;
+    for start in (0..slots).step_by(slots_per_key) {
+        let before = observed;
+        for slot in start..start + slots_per_key {
+            match owners.id(slot) {
+                0 => (),
+                u32::MAX => {
+                    observed += 1;
+                    duplicate += 1;
+                }
+                id => {
+                    observed += 1;
+                    exons[id as usize - 1].unique_kmers += 1;
+                }
+            }
         }
+        ensure!(
+            observed > before,
+            "simplitig k-mer has no target; inconsistent GGCAT/SSHash index"
+        );
+    }
+    if level == crate::Level::Exon || feature_catalog.is_some() {
+        sshash_lib::dispatch_on_k!(args.k, K => features::write_coverage::<K>(
+            stage.path(), reference, &dict, &owners, &exons, feature_catalog.as_ref()
+        ))?;
     }
     dict.save(stage.path().join("dictionary"))
         .map_err(|e| anyhow::anyhow!("saving SSHash: {e}"))?;
     owners.write(&stage.path().join("owners.bin"))?;
     let meta = Metadata {
-        level: args.level,
+        level,
         junctions: junction_metadata,
         isoforms: None,
-        format_version: FORMAT_VERSION,
+        features: feature_catalog,
+        format_version: if args.genomic_features {
+            FEATURE_FORMAT_VERSION
+        } else {
+            FORMAT_VERSION
+        },
         expresso_version: env!("CARGO_PKG_VERSION").to_string(),
         sshash_version: "0.7.1".into(),
         k: args.k,
@@ -435,6 +599,8 @@ pub fn build(args: &BuildArgs) -> Result<()> {
         owner_bits: bits,
         indexed_kmers: count,
         duplicate_kmers: duplicate,
+        strand_specific: args.strand_specific,
+        oriented_kmers: args.strand_specific.then_some(observed),
         exons,
     };
     let mut out = BufWriter::new(File::create(stage.path().join("metadata.json"))?);
@@ -454,6 +620,8 @@ fn assign<const K: usize>(
     dict: &Dictionary,
     owners: &AtomicOwners,
     pool: &rayon::ThreadPool,
+    strand_specific: bool,
+    parents: Option<&[(u32, u32)]>,
 ) -> Result<()>
 where
     Kmer<K>: KmerBits,
@@ -477,7 +645,11 @@ where
                                     hit.is_found(),
                                     "reference k-mer absent from GGCAT/SSHash index"
                                 );
-                                owners.assign(hit.kmer_id as usize, record.value);
+                                owners.assign(
+                                    owner_slot(hit, strand_specific),
+                                    record.value,
+                                    parents,
+                                );
                             }
                         }
                         Ok(())
@@ -491,21 +663,75 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hierarchical_owners_are_independent_of_assignment_order_and_width() {
+        // 1-4: one gene, its exonic fallback, an intron, and an exon.
+        // 5 is a junction of the same gene; 6-8 are a second gene and its exonic bins.
+        // 9 and 10 are distinct intergenic regions.
+        let parents = [
+            (1, 0),
+            (1, 2),
+            (1, 0),
+            (1, 2),
+            (1, 2),
+            (6, 0),
+            (6, 7),
+            (6, 7),
+            (9, 0),
+            (10, 0),
+        ];
+        let slots = parents.len().pow(3);
+        for width_boundary in [65_534, 65_535] {
+            let table = AtomicOwners::new(slots, width_boundary).unwrap();
+            let cases = (1..=parents.len()).flat_map(|a| {
+                (1..=parents.len()).flat_map(move |b| (1..=parents.len()).map(move |c| [a, b, c]))
+            });
+            let expected = cases
+                .enumerate()
+                .map(|(slot, ids)| {
+                    for id in ids {
+                        table.assign(slot, id as u64, Some(&parents));
+                    }
+                    let expected = match ids {
+                        [a, b, c] if a == b && b == c => a as u32,
+                        ids if ids.iter().all(|&id| [2, 4, 5].contains(&id)) => 2,
+                        ids if ids.iter().all(|&id| id <= 5) => 1,
+                        ids if ids.iter().all(|&id| [7, 8].contains(&id)) => 7,
+                        ids if ids.iter().all(|&id| (6..=8).contains(&id)) => 6,
+                        _ => u32::MAX,
+                    };
+                    (ids, expected)
+                })
+                .collect::<Vec<_>>();
+            let owners = Owners {
+                table: table.finish(),
+                strand_specific: false,
+            };
+            for (slot, (ids, expected)) in expected.into_iter().enumerate() {
+                assert_eq!(owners.id(slot), expected, "{width_boundary}: {ids:?}");
+            }
+        }
+    }
+
     #[test]
     fn compact_ids_and_shared_ownership() {
         for n in [65_534, 65_535] {
             let table = AtomicOwners::new(3, n).unwrap();
-            table.assign(0, 1);
-            table.assign(0, 1);
-            table.assign(1, 1);
-            table.assign(1, 2);
-            table.assign(1, 1);
-            table.assign(2, n as u64);
-            let table = table.finish();
-            assert_eq!(table.exon(0), Some(0));
-            assert_eq!(table.exon(1), None);
-            assert_eq!(table.exon(2), Some(n - 1));
-            assert_eq!(matches!(table, Owners::U16(_)), n == 65_534);
+            table.assign(0, 1, None);
+            table.assign(0, 1, None);
+            table.assign(1, 1, None);
+            table.assign(1, 2, None);
+            table.assign(1, 1, None);
+            table.assign(2, n as u64, None);
+            let owners = Owners {
+                table: table.finish(),
+                strand_specific: false,
+            };
+            assert_eq!(owners.id(0), 1);
+            assert_eq!(owners.id(1), u32::MAX);
+            assert_eq!(owners.id(2), n as u32);
+            assert_eq!(matches!(owners.table, OwnerTable::U16(_)), n == 65_534);
         }
     }
 }

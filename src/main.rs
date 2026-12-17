@@ -6,6 +6,7 @@ mod eab;
 mod efv;
 mod exons;
 mod export;
+mod features;
 mod index;
 mod input;
 mod isoforms;
@@ -92,10 +93,30 @@ enum Command {
         #[arg(short, long)]
         index: PathBuf,
     },
+    /// Report per-exon k-mer coverage and a distribution of excluded fractions.
+    Stat {
+        #[arg(short, long)]
+        index: PathBuf,
+        /// Write the per-exon table to this new CSV file.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Args, Clone)]
 pub struct BuildArgs {
+    /// Index exons, introns, intergenic intervals and optionally junctions together.
+    #[arg(long, requires = "gtf", conflicts_with = "isoforms")]
+    genomic_features: bool,
+    /// Add a GTF and its matching genome FASTA. Repeat for more references.
+    #[arg(long, num_args = 2, value_names = ["GTF", "GENOME"], requires = "genomic_features")]
+    reference_pair: Vec<PathBuf>,
+    /// Index up to this many additional windows across each exon boundary (default 5).
+    #[arg(long, requires = "genomic_features")]
+    exon_flank: Option<usize>,
+    /// Require input k-mers to match the reference orientation in exon or gene mode.
+    #[arg(long, conflicts_with = "isoforms")]
+    strand_specific: bool,
     /// Build disjoint exon/intersection features and a GTF isoform exposure model.
     /// Requires --gtf/--genome; uses original exon intervals, without junction expansion.
     #[arg(long, requires = "gtf")]
@@ -145,6 +166,12 @@ pub struct QuantifyArgs {
 
 #[derive(Args)]
 pub struct QueryOptions {
+    /// Normalize genomic-feature matrices by the sample's weighted valid k-mer total.
+    #[arg(long, value_enum)]
+    matrix_normalization: Option<features::MatrixNormalization>,
+    /// Also write gene matrices split by GTF gene biotype.
+    #[arg(long)]
+    by_gene_type: bool,
     /// One dataset path per line, relative to this list's directory, or absolute.
     /// Optional TSV columns: dataset_name<TAB>path[<TAB>reads|unitigs|auto].
     #[arg(short = 'f', long)]
@@ -282,5 +309,6 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&meta)?);
             Ok(())
         }
+        Command::Stat { index, output } => features::stat(&index, output.as_deref()),
     }
 }

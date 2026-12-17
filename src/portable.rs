@@ -80,6 +80,7 @@ pub fn pack(input: &Path, destination: &Path) -> Result<()> {
     let catalogue = serde_json::to_vec(&serde_json::json!({
         "version":1,"level":results.level,"reference":compact::hex(&results.reference),
         "k":results.manifest["k"],
+        "strand_specific":results.manifest["strand_specific"].as_bool().unwrap_or(false),
         "targets":results.exons,"datasets":catalogue,"coverage":results.manifest["coverage"],
         "failed_datasets":results.manifest["failed_datasets"],
         "approximate":true,"global_semantics":"sum of exact rounded counts before independent quantization"
@@ -167,6 +168,7 @@ pub(crate) fn load(path: &Path) -> Result<export::Results> {
     global["statistics"] = statistics.into();
     let manifest = serde_json::json!({"format":"compact", "compact_format_version":1,"level":level,
         "k":catalogue["k"],
+        "strand_specific":catalogue["strand_specific"].as_bool().unwrap_or(false),
         "global":global,"datasets":datasets,"coverage":catalogue["coverage"],"failed_datasets":catalogue["failed_datasets"],"statistics":catalogue["global_semantics"]});
     Ok(export::Results {
         input: path.to_owned(),

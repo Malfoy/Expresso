@@ -119,13 +119,14 @@ exactly one `gene_id` and `transcript_id`. Transcript exons are sorted by genomi
 coordinates in strand order; duplicate rows are deduplicated, and overlapping
 exons within a transcript or inconsistent gene/transcript membership are errors.
 
-Annotated mode uses up to `k-1` transcript bases on each side of each junction.
-This includes k-mers spanning several annotated junctions around short exons.
+Annotated mode uses up to `k - min_anchor` transcript bases on each side of a
+junction. Both adjoining exons must supply at least `min_anchor` bases, five by
+default. A window may span several annotated junctions.
 All mode first merges intersecting exon intervals within each gene on the same
 contig and strand. Each merged exon spans the minimum start to the maximum end;
 overlap chains are merged transitively, while adjacent intervals without a
-shared base remain separate. It then joins each merged exon's last `k-1` bases
-to another's first `k-1` bases, respecting the gene's strand but allowing both
+shared base remain separate. It then joins up to `k - min_anchor` bases from
+each flank, respecting the gene's strand but allowing both
 exon orders. It includes exon skipping and reverse-order/back-splice candidates. It excludes
 self-pairs, overlapping exon pairs, and unannotated chains of three or more
 exons. A short pair contributes only the k-mers its available sequence supports.
@@ -547,10 +548,13 @@ geckodriver --host 127.0.0.1 --port 4444
 cargo test --test viewer_browser --locked -- --ignored
 ```
 
-Rust tests cover the EAB codecs and bit widths, integer boundaries, integrity
-checks, exon and gene ownership, weighted counting, filtered export, portable
-index round trips, global sums, and failures. Junction tests compare annotated
-transcripts and ordered merged-exon pairs against an independent k-mer oracle.
+Rust tests cover EAB codecs and bit widths, owner ID boundaries, weighted counting,
+filtered export, global sums, and invalid index and vector files. Genomic-feature
+tests query every possible 5-mer in both strand modes and verify each assignment
+across the exon, junction, intron, intergenic, and gene matrices. They also cover
+multiple references, junction thresholds, coverage histograms, compressed CPM
+matrices, and dataset failures. Junction tests compare annotated transcripts
+and ordered merged-exon pairs against an independent k-mer oracle.
 Isoform tests independently reconstruct canonical feature memberships and
 multiplicities, verify exact compressed counts, and fit exon skipping, identical
 profiles, and rank-deficient examples. Count-only inference is tested after the

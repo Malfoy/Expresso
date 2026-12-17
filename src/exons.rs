@@ -55,6 +55,7 @@ pub(crate) struct Names {
     pub exons: BTreeSet<String>,
     pub genes: BTreeSet<String>,
     pub transcripts: BTreeSet<String>,
+    pub gene_types: BTreeSet<String>,
 }
 
 type Annotation = BTreeMap<String, BTreeMap<Locus, Names>>;
@@ -118,6 +119,9 @@ pub(crate) fn attributes(mut text: &str) -> Result<Names> {
             }
             "transcript_id" => {
                 names.transcripts.insert(value);
+            }
+            "gene_type" | "gene_biotype" => {
+                names.gene_types.insert(value);
             }
             _ => {}
         }

@@ -132,3 +132,73 @@ mod tests {
         assert_eq!(round_ratio(u64::MAX as u128, 1).unwrap(), u64::MAX);
     }
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_point_range_and_carry_are_exact() {
+        for (input, expected) in [
+            ("+42.", 42_000_000),
+            (".1", 100_000),
+            ("1.99999949", 1_999_999),
+            ("1.99999950", 2_000_000),
+            ("18446744073709.5516154", u64::MAX),
+        ] {
+            assert_eq!(decimal(input).unwrap(), expected, "{input}");
+        }
+        for input in [
+            "1e6",
+            "++1",
+            ".",
+            "+",
+            "４",
+            "18446744073709.5516155",
+            "18446744073710",
+        ] {
+            assert!(decimal(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn unsigned_ratio_rounding_handles_the_largest_inputs() {
+        assert_eq!(round_ratio(u128::MAX, u128::MAX).unwrap(), 1);
+        assert_eq!(round_ratio(1, 3).unwrap(), 0);
+        assert_eq!(round_ratio(2, 3).unwrap(), 1);
+        assert_eq!(
+            round_ratio(u128::from(u64::MAX) * 2 - 1, 2).unwrap(),
+            u64::MAX
+        );
+        assert!(round_ratio(u128::from(u64::MAX) * 2 + 1, 2).is_err());
+        assert!(round_ratio(1, 0).is_err());
+    }
+
+    #[test]
+    fn read_mode_ignores_tags_and_auto_validates_recognized_tags() {
+        assert_eq!(weight(b"\xff", 2, 3, Mode::Reads).unwrap(), 1);
+        assert_eq!(weight(b"invalid km:f:NaN", 2, 3, Mode::Reads).unwrap(), 1);
+        assert_eq!(
+            weight(b"name unrecognized:f:5", 2, 3, Mode::Auto).unwrap(),
+            SCALE
+        );
+        assert_eq!(
+            weight(b"a ka:i:5 km:f:5.0", 3, 3, Mode::Unitigs).unwrap(),
+            5 * SCALE
+        );
+        assert_eq!(weight(b"a KC:i:0", 3, 3, Mode::Unitigs).unwrap(), 0);
+        assert_eq!(weight(b"a KC:i:1", 5, 3, Mode::Unitigs).unwrap(), 333_333);
+        for bad in [
+            b"\xff".as_slice(),
+            b"x km:f:NaN",
+            b"x ka:i:1 km:f:2",
+            b"x KC:i:1 KC:i:1",
+            b"x KC:i:-1",
+            b"x KC:i:18446744073709551615",
+        ] {
+            assert!(weight(bad, 3, 3, Mode::Auto).is_err(), "{bad:?}");
+        }
+        assert!(weight(b"a KC:i:1", 2, 3, Mode::Auto).is_err());
+        assert!(weight(b"a KC:i:1", 3, 0, Mode::Auto).is_err());
+    }
+}

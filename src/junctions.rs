@@ -25,6 +25,9 @@ pub struct Options {
     /// Larger genes retain annotated junctions. Both exon orders are included.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
     pub junction_max_exons: u32,
+    /// Minimum sequenced bases from each adjoining exon in a junction k-mer.
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+    pub junction_min_anchor: u32,
 }
 
 impl Default for Options {
@@ -32,6 +35,7 @@ impl Default for Options {
         Self {
             junctions: Mode::None,
             junction_max_exons: 50,
+            junction_min_anchor: 5,
         }
     }
 }
@@ -59,9 +63,15 @@ pub struct Stats {
 pub struct Metadata {
     pub mode: Mode,
     pub max_exons: u32,
+    #[serde(default = "previous_anchor")]
+    pub min_anchor: u32,
     #[serde(default)]
     pub exon_counting: ExonCounting,
     pub stats: Stats,
+}
+
+fn previous_anchor() -> u32 {
+    1
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -163,6 +173,39 @@ pub fn write_contig(
     out: &mut dyn Write,
     stats: &mut Stats,
 ) -> Result<()> {
+    visit_contig(
+        genes,
+        bases,
+        k,
+        options,
+        stats,
+        |name, (donor, acceptor), strand, source, seq| {
+            if seq.is_empty() {
+                return Ok(());
+            }
+            writeln!(
+                out,
+                ">{} kind=junction donor={donor} acceptor={acceptor} strand={} source={source}",
+                header_value(name),
+                strand as char
+            )?;
+            out.write_all(seq)?;
+            writeln!(out)?;
+            Ok(())
+        },
+    )
+}
+
+pub fn visit_contig(
+    genes: &BTreeMap<String, Gene>,
+    bases: &[u8],
+    k: usize,
+    options: &Options,
+    stats: &mut Stats,
+    mut emit: impl FnMut(&str, (usize, usize), u8, &str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let anchor = options.junction_min_anchor as usize;
+    let flank = k.saturating_sub(anchor);
     for (name, gene) in genes {
         let mut contexts: HashSet<Context> = HashSet::new();
         let mut boundaries = BTreeSet::new();
@@ -185,21 +228,20 @@ pub fn write_contig(
             }
             for (i, pair) in path.windows(2).enumerate() {
                 let edge = boundary(pair[0], pair[1]);
-                boundaries.insert(edge);
+                let new_boundary = boundaries.insert(edge);
                 let cut = offsets[i];
-                let context = &seq[cut.saturating_sub(k - 1)..seq.len().min(cut + k - 1)];
+                if anchor > flank || pair.iter().any(|e| e.end - e.start + 1 < anchor) {
+                    if new_boundary {
+                        emit(name, edge, gene.strand, "annotated", &[])?;
+                    }
+                    continue;
+                }
+                let context = &seq[cut.saturating_sub(flank)..seq.len().min(cut + flank)];
                 if context.len() >= k && contexts.insert((edge.0, edge.1, context.to_vec())) {
-                    writeln!(
-                        out,
-                        ">{} kind=junction donor={} acceptor={} strand={} source=annotated",
-                        header_value(name),
-                        edge.0,
-                        edge.1,
-                        gene.strand as char
-                    )?;
-                    out.write_all(context)?;
-                    writeln!(out)?;
+                    emit(name, edge, gene.strand, "annotated", context)?;
                     stats.sequence_records += 1;
+                } else if new_boundary && context.len() < k {
+                    emit(name, edge, gene.strand, "annotated", &[])?;
                 }
             }
         }
@@ -218,7 +260,7 @@ pub fn write_contig(
             .iter()
             .map(|&exon| {
                 let seq = sequence(bases, exon)?;
-                let n = (k - 1).min(seq.len());
+                let n = flank.min(seq.len());
                 Ok((exon, seq[..n].to_vec(), seq[seq.len() - n..].to_vec()))
             })
             .collect::<Result<_>>()?;
@@ -228,24 +270,18 @@ pub fn write_contig(
                     continue;
                 }
                 let edge = boundary(*left, *right);
-                if boundaries.insert(edge) {
+                let new_boundary = boundaries.insert(edge);
+                if new_boundary {
                     stats.additional_pairs += 1;
                 }
                 let mut context = Vec::with_capacity(tail.len() + head.len());
                 context.extend(tail);
                 context.extend(head);
                 if context.len() >= k && contexts.insert((edge.0, edge.1, context.clone())) {
-                    writeln!(
-                        out,
-                        ">{} kind=junction donor={} acceptor={} strand={} source=all",
-                        header_value(name),
-                        edge.0,
-                        edge.1,
-                        gene.strand as char
-                    )?;
-                    out.write_all(&context)?;
-                    writeln!(out)?;
+                    emit(name, edge, gene.strand, "all", &context)?;
                     stats.sequence_records += 1;
+                } else if new_boundary && context.len() < k {
+                    emit(name, edge, gene.strand, "all", &[])?;
                 }
             }
         }

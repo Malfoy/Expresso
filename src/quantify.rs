@@ -1,7 +1,7 @@
 use crate::{
     QueryOptions,
     abundance::round_ratio,
-    compact,
+    compact, features,
     index::{self, Metadata, Owners},
     input::{self, Dataset},
     output,
@@ -31,6 +31,7 @@ pub(crate) struct Counts {
 
 struct OutputContext<'a> {
     meta: &'a Metadata,
+    targets: &'a [index::Exon],
     options: &'a QueryOptions,
     reference: [u8; 32],
 }
@@ -64,7 +65,7 @@ where
         for window in run.windows(K) {
             let hit = query.lookup(window);
             if hit.is_found()
-                && let Some(exon) = owners.exon(hit.kmer_id as usize)
+                && let Some(exon) = owners.target(hit)
             {
                 add(&mut counts.values[exon], value)?;
                 add(&mut counts.metrics.assigned_kmers, 1)?;
@@ -165,7 +166,13 @@ where
 }
 
 pub fn run(index_dir: &Path, threads: usize, options: &QueryOptions) -> Result<()> {
-    if Metadata::load(index_dir)?.isoforms.is_some() {
+    let meta = Metadata::load(index_dir)?;
+    ensure!(
+        meta.features.is_some()
+            || (options.matrix_normalization.is_none() && !options.by_gene_type),
+        "matrix options require an index built with --genomic-features"
+    );
+    if meta.isoforms.is_some() {
         return crate::isoforms::quantify(index_dir, threads, options);
     }
     ensure!(
@@ -179,7 +186,6 @@ pub fn run(index_dir: &Path, threads: usize, options: &QueryOptions) -> Result<(
     ensure!(options.unitig_k != Some(0), "unitig-k must be positive");
     let datasets = input::datasets(&options.fof, options.mode)?;
     let stage = index::staging(&options.output)?;
-    let meta = Metadata::load(index_dir)?;
     let dict = Dictionary::load(index_dir.join("dictionary"))
         .map_err(|e| anyhow::anyhow!("loading SSHash: {e}"))?;
     ensure!(
@@ -197,11 +203,18 @@ pub fn run(index_dir: &Path, threads: usize, options: &QueryOptions) -> Result<(
                 .build()
         })
         .collect::<std::result::Result<_, _>>()?;
-    let n = meta.exons.len();
+    let gene_targets = meta
+        .features
+        .as_ref()
+        .map(|catalog| catalog.gene_targets(&meta.exons))
+        .transpose()?;
+    let targets = gene_targets.as_deref().unwrap_or(&meta.exons);
+    let n = targets.len();
     let output_context = OutputContext {
         meta: &meta,
+        targets,
         options,
-        reference: compact::reference_id(&meta.exons),
+        reference: compact::reference_id(targets),
     };
     let mut total = vec![0u64; n];
     let mut total_kmers = 0u128;
@@ -248,7 +261,7 @@ pub fn run(index_dir: &Path, threads: usize, options: &QueryOptions) -> Result<(
                     let position = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&id) = order.get(position) else { break };
                     let dataset = &datasets[id];
-                    let counts = sshash_lib::dispatch_on_k!(meta.k, K => count::<K>(dataset, dict, owners, n, pool, options));
+                    let counts = sshash_lib::dispatch_on_k!(meta.k, K => count::<K>(dataset, dict, owners, meta.exons.len(), pool, options));
                     let skip_failed_input = counts.is_err() && options.keep_going;
                     let result = counts.and_then(|counts| finish_dataset(id, dataset, counts, output_context, dataset_dir, scratch));
                     // Output and aggregation errors remain fatal, including disk-full errors.
@@ -313,6 +326,20 @@ pub fn run(index_dir: &Path, threads: usize, options: &QueryOptions) -> Result<(
         );
         Ok(())
     })?;
+    let matrix_normalization = options.matrix_normalization.unwrap_or_default();
+    let matrices = if let Some(catalog) = &meta.features {
+        let samples = features::MatrixSamples::from_manifest(&datasets, &manifest)?;
+        features::write_matrices(
+            stage.path(),
+            scratch.path(),
+            catalog,
+            &samples,
+            options,
+            meta.junctions.is_some(),
+        )?
+    } else {
+        Vec::new()
+    };
     manifest.retain(|entry| !entry.is_null());
     let mut statistics = options.stats.then(|| vec![vec![0u64; n]; 5]);
     if let Some(statistics) = statistics.as_mut() {
@@ -400,7 +427,7 @@ pub fn run(index_dir: &Path, threads: usize, options: &QueryOptions) -> Result<(
                     "max",
                     "datasets_detected",
                 ])?;
-                for (id, e) in meta.exons.iter().enumerate() {
+                for (id, e) in targets.iter().enumerate() {
                     csv.serialize((
                         id + 1,
                         &e.name,
@@ -418,7 +445,7 @@ pub fn run(index_dir: &Path, threads: usize, options: &QueryOptions) -> Result<(
                     meta.level.columns()[1],
                     "abundance",
                 ])?;
-                for (id, (exon, value)) in meta.exons.iter().zip(&total).enumerate() {
+                for (id, (exon, value)) in targets.iter().zip(&total).enumerate() {
                     csv.serialize((id + 1, &exon.name, value))?;
                 }
             }
@@ -439,7 +466,7 @@ pub fn run(index_dir: &Path, threads: usize, options: &QueryOptions) -> Result<(
                 "unique_kmers",
                 "kmer_length",
             ])?;
-            for (i, e) in meta.exons.iter().enumerate() {
+            for (i, e) in targets.iter().enumerate() {
                 csv.serialize((i + 1, &e.name, e.length, e.unique_kmers, e.kmer_length))?;
             }
             Ok(())
@@ -456,6 +483,8 @@ pub fn run(index_dir: &Path, threads: usize, options: &QueryOptions) -> Result<(
         "compression":options.compression, "batch_bases":options.batch_bases, "stats":options.stats,
             "format": options.format, "compact_format_version": if options.format == output::Format::Compact {Some(1)} else {None},
             "level":meta.level,
+            "strand_specific":meta.strand_specific,
+            "matrices":matrices, "matrix_normalization":matrix_normalization,
             "reference":{"file":reference_file,"sha256":compact::hex(&output_context.reference),"targets":n},
             "global":global_entry,
             "coverage":{"requested_datasets":datasets.len(), "completed_datasets":manifest.len(),
@@ -489,6 +518,11 @@ fn finish_dataset(
     scratch: &Path,
 ) -> Result<(Counts, serde_json::Value)> {
     let (meta, options) = (context.meta, context.options);
+    if let Some(catalog) = &meta.features {
+        let gene_counts = catalog.aggregate(&mut counts.values)?;
+        features::write_column(scratch, id, &counts.values)?;
+        counts.values = gene_counts;
+    }
     for value in &mut counts.values {
         *value = round_ratio(*value as u128, dataset.mode.scale() as u128)?;
     }
@@ -510,7 +544,7 @@ fn finish_dataset(
                 meta.level.columns()[1],
                 "abundance",
             ])?;
-            for (id, (exon, value)) in meta.exons.iter().zip(&counts.values).enumerate() {
+            for (id, (exon, value)) in context.targets.iter().zip(&counts.values).enumerate() {
                 csv.serialize((id + 1, &exon.name, value))?;
             }
             Ok(())

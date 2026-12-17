@@ -200,4 +200,54 @@ mod tests {
             super::decode(br#"{"targets":1,"reference":"bad","selected":[0]}"#, b"bad").is_err()
         );
     }
+
+    #[test]
+    fn prepared_vector_supports_repeated_empty_and_reordered_selections() {
+        let vector = include_bytes!("../tests/data/full-u64.eab.zst");
+        let request = |selected: &[usize]| {
+            serde_json::to_vec(&serde_json::json!({
+                "targets":5,"reference":"e2eddccdd8c0b2effc375a239e518c0717246d9200a7407a836b253718047501",
+                "selected":selected,"encoding":"eab"
+            }))
+            .unwrap()
+        };
+        let prepared = super::prepare(&request(&[]), vector).unwrap();
+        assert!(super::select(&request(&[]), &prepared).unwrap().is_empty());
+        assert_eq!(
+            super::select(&request(&[3, 0, 3]), &prepared).unwrap(),
+            ["18446744073709551615", "0", "18446744073709551615"].map(|v| Some(v.to_owned()))
+        );
+        assert!(super::select(&request(&[0, 5]), &prepared).is_err());
+        assert_eq!(
+            super::select(&request(&[4, 1]), &prepared).unwrap(),
+            [Some("1".into()), Some("1".into())]
+        );
+    }
+
+    #[test]
+    fn decoder_validates_request_before_reading_vector() {
+        let hash = "e2eddccdd8c0b2effc375a239e518c0717246d9200a7407a836b253718047501";
+        for (request, expected) in [
+            (
+                serde_json::json!({"targets":100_000_001,"reference":hash,"selected":[]}),
+                "browser decoder limit",
+            ),
+            (
+                serde_json::json!({"targets":5,"reference":"é".repeat(32),"selected":[]}),
+                "Invalid reference hash",
+            ),
+            (
+                serde_json::json!({"targets":5,"reference":hash,"selected":[5]}),
+                "Target ID out of range",
+            ),
+            (
+                serde_json::json!({"targets":5,"reference":hash,"selected":[],"encoding":"csv"}),
+                "invalid vector encoding",
+            ),
+        ] {
+            let request = serde_json::to_vec(&request).unwrap();
+            let error = super::decode(&request, b"").unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
 }

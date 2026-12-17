@@ -98,4 +98,46 @@ mod tests {
         assert!(FloatVector::read(raw.as_slice(), 4, &[9; 32]).is_err());
         assert!(write(Vec::new(), &[Some(f64::NAN)], &[9; 32]).is_err());
     }
+
+    #[test]
+    fn efv_rejects_noncanonical_missing_values_and_invalid_abundances() {
+        let reference = [7; 32];
+        let mut fixture = Vec::new();
+        write(&mut fixture, &[None, Some(f64::from_bits(1))], &reference).unwrap();
+        for value in [
+            -1.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(MISSING + 1),
+        ] {
+            let mut raw = fixture.clone();
+            raw[48..56].copy_from_slice(&value.to_le_bytes());
+            let end = raw.len() - 4;
+            let crc = crc32fast::hash(&raw[..end]);
+            raw[end..].copy_from_slice(&crc.to_le_bytes());
+            assert!(FloatVector::read(raw.as_slice(), 2, &reference).is_err());
+            assert!(write(Vec::new(), &[Some(value)], &reference).is_err());
+        }
+        let vector = FloatVector::read(fixture.as_slice(), 2, &reference).unwrap();
+        assert_eq!(vector.get(0).unwrap(), None);
+        assert_eq!(vector.get(1).unwrap().unwrap().to_bits(), 1);
+    }
+
+    #[test]
+    fn efv_requires_matching_dimensions_and_complete_frame() {
+        let reference = [7; 32];
+        let mut raw = Vec::new();
+        write(&mut raw, &[Some(0.0)], &reference).unwrap();
+        for end in 0..raw.len() {
+            assert!(FloatVector::read(&raw[..end], 1, &reference).is_err());
+        }
+        let mut wrong_dimension = raw.clone();
+        wrong_dimension[40..48].copy_from_slice(&2u64.to_le_bytes());
+        let end = wrong_dimension.len() - 4;
+        let crc = crc32fast::hash(&wrong_dimension[..end]);
+        wrong_dimension[end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(FloatVector::read(wrong_dimension.as_slice(), 1, &reference).is_err());
+        raw.push(0);
+        assert!(FloatVector::read(raw.as_slice(), 1, &reference).is_err());
+    }
 }

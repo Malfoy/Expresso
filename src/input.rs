@@ -229,8 +229,7 @@ pub fn datasets(fof: &Path, default: Mode) -> Result<Vec<Dataset>> {
             .enumerate()
     {
         let line = line?;
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
         let fields: Vec<_> = line.split('\t').map(str::trim).collect();
@@ -313,7 +312,64 @@ fn basename(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::{fs, io::Write};
+
+    #[test]
+    fn file_of_files_resolves_absolute_and_relative_paths_and_mode_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let list = temp.path().join("input list");
+        fs::create_dir(&list).unwrap();
+        let relative = list.join("sample one.fq.xz");
+        let absolute = temp.path().join("sample two.fa.zstd");
+        File::create(&relative).unwrap();
+        File::create(&absolute).unwrap();
+        let fof = list.join("samples.tsv");
+        fs::write(
+            &fof,
+            format!("# comment\r\n\r\n sample one.fq.xz \r\nabs\t{}\tunitigs\r\nauto\tsample one.fq.xz\tauto\r\n", absolute.display()),
+        )
+        .unwrap();
+        let rows = datasets(&fof, Mode::Reads).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].name, "000001_sample_one");
+        assert_eq!(rows[0].path, relative.canonicalize().unwrap());
+        assert!(matches!(rows[0].mode, Mode::Reads));
+        assert_eq!(rows[1].name, "abs");
+        assert_eq!(rows[1].path, absolute.canonicalize().unwrap());
+        assert!(matches!(rows[1].mode, Mode::Unitigs));
+        assert_eq!(rows[2].name, "auto");
+        assert!(matches!(rows[2].mode, Mode::Auto));
+    }
+
+    #[test]
+    fn file_of_files_rejects_malformed_rows_and_nonfiles() {
+        let temp = tempfile::tempdir().unwrap();
+        let fof = temp.path().join("samples.tsv");
+        File::create(temp.path().join("reads.fa")).unwrap();
+        fs::create_dir(temp.path().join("folder")).unwrap();
+        for (contents, expected) in [
+            (" \t \n # comment\n", "contains no datasets"),
+            ("x\treads.fa\nx\treads.fa\n", "duplicate dataset name"),
+            ("\treads.fa\n", "dataset name must contain"),
+            ("x\t\n", "empty dataset path"),
+            ("x\treads.fa\t\n", "invalid mode on FOF line 1"),
+            ("x\treads.fa\tAUTO\n", "invalid mode on FOF line 1"),
+            ("x\treads.fa\treads\twrong\n", "expected path or name"),
+            ("x y\treads.fa\n", "dataset name must contain"),
+            ("..\treads.fa\n", "dataset name must contain"),
+            ("# comment\nx\tabsent.fa\n", "resolving FOF line 2"),
+            ("x\tfolder\n", "not a regular file"),
+        ] {
+            fs::write(&fof, contents).unwrap();
+            match datasets(&fof, Mode::Reads) {
+                Ok(_) => panic!("accepted malformed file-of-files: {contents:?}"),
+                Err(error) => assert!(
+                    error.to_string().contains(expected),
+                    "{contents:?}: {error}"
+                ),
+            }
+        }
+    }
 
     fn encode(data: &[u8], codec: &str) -> Vec<u8> {
         match codec {
